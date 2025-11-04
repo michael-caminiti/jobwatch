@@ -1,0 +1,31 @@
+poll_minutes: 240  # how often to check (0 disables auto-check)
+
+include_filters:
+  - QA
+  - Quality
+  - Automation
+
+exclude_filters:
+  - Senior Director
+  - VP
+
+companies:
+  - name: Tailscale
+    type: greenhouse
+    org: tailscale
+
+  - name: Wealthbox
+    type: lever
+    org: wealthbox
+
+  - name: Arine
+    type: ashby
+    org: arine
+
+  - name: Example Generic
+    type: generic
+    url: https://example.com/careers
+    item_selector: ".job"
+    title_selector: ".title"
+    location_selector: ".location"
+    link_selector: "a"
