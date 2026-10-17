@@ -1,135 +1,310 @@
+# scrapers.py
 import re
+import time
+from typing import List, Dict, Any, Optional
 import requests
 from bs4 import BeautifulSoup
-from datetime import datetime
-from dateutil import parser as dateparser
 
-UserAgent = {"User-Agent": "JobWatch/1.0 (+local use)"}
+UA = {"User-Agent": "JobWatch/1.0 (+local)"}
+TIMEOUT = 10
 
-def _norm(job_id, title, company, location, url, published_at=None, source=None):
+
+# -------------------- helpers --------------------
+def _valid_org(org: Optional[str]) -> Optional[str]:
+    if not org:
+        return None
+    org = org.strip().lower()
+    if re.fullmatch(r"[a-z0-9-]+", org):
+        return org
+    return None
+
+
+def _http_get_json(url: str, tries: int = 2) -> Optional[Any]:
+    for i in range(tries):
+        try:
+            resp = requests.get(url, headers=UA, timeout=TIMEOUT)
+            if resp.status_code == 429 and i + 1 < tries:
+                time.sleep(1.2)
+                continue
+            resp.raise_for_status()
+            return resp.json()
+        except requests.exceptions.SSLError:
+            return None
+        except requests.RequestException:
+            if i + 1 == tries:
+                return None
+            time.sleep(0.7)
+    return None
+
+
+def _http_get_html(url: str, tries: int = 2) -> Optional[str]:
+    for i in range(tries):
+        try:
+            resp = requests.get(url, headers=UA, timeout=TIMEOUT)
+            if resp.status_code == 429 and i + 1 < tries:
+                time.sleep(1.2)
+                continue
+            resp.raise_for_status()
+            return resp.text
+        except requests.exceptions.SSLError:
+            return None
+        except requests.RequestException:
+            if i + 1 == tries:
+                return None
+            time.sleep(0.7)
+    return None
+
+
+def _normalize_title(t: str) -> str:
+    return re.sub(r"\s+", " ", t or "").strip()
+
+
+def _mk_job(company: str, title: str, url: str, location: str = "") -> Dict[str, str]:
     return {
-        "job_id": str(job_id),
-        "title": title.strip() if title else None,
         "company": company,
-        "location": (location or "").strip(),
-        "url": url,
-        "published_at": _parse_dt(published_at),
-        "source": source,
+        "title": _normalize_title(title),
+        "url": url.strip(),
+        "location": location.strip(),
     }
 
-def _parse_dt(val):
-    if not val:
-        return None
-    if isinstance(val, datetime):
-        return val.isoformat()
-    try:
-        return dateparser.parse(val).isoformat()
-    except Exception:
-        return None
 
-def scrape_greenhouse(company_conf):
-    org = company_conf["org"]
-    company = company_conf.get("name", org)
-    url = f"https://boards-api.greenhouse.io/v1/boards/{org}/jobs"
-    r = requests.get(url, headers=UserAgent, timeout=30)
-    r.raise_for_status()
+# -------------------- ATS scrapers --------------------
+def fetch_greenhouse(company: str, org: Optional[str]) -> List[Dict[str, str]]:
+    slug = _valid_org(org)
+    if not slug:
+        raise ValueError(f"Invalid Greenhouse org: {org}")
+    api = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
+    data = _http_get_json(api)
+    if not data or "jobs" not in data:
+        return []
     out = []
-    for j in r.json().get("jobs", []):
-        job_id = j.get("id")
-        title = j.get("title")
-        gh_url = j.get("absolute_url")
-        loc = (j.get("location") or {}).get("name")
-        created = j.get("updated_at") or j.get("created_at")
-        out.append(_norm(job_id, title, company, loc, gh_url, created, "greenhouse"))
+    for j in data.get("jobs", []):
+        title = j.get("title", "")
+        url = j.get("absolute_url") or j.get("url") or f"https://boards.greenhouse.io/{slug}"
+        loc = ""
+        if isinstance(j.get("location"), dict):
+            loc = j["location"].get("name", "")
+        out.append(_mk_job(company, title, url, loc))
     return out
 
-def scrape_lever(company_conf):
-    org = company_conf["org"]
-    company = company_conf.get("name", org)
-    url = f"https://api.lever.co/v0/postings/{org}?mode=json"
-    r = requests.get(url, headers=UserAgent, timeout=30)
-    r.raise_for_status()
+
+def fetch_lever(company: str, org: Optional[str]) -> List[Dict[str, str]]:
+    slug = _valid_org(org)
+    if not slug:
+        raise ValueError(f"Invalid Lever org: {org}")
+    api = f"https://api.lever.co/v0/postings/{slug}?mode=json"
+    data = _http_get_json(api)
+    if not isinstance(data, list):
+        return []
     out = []
-    for j in r.json():
-        job_id = j.get("id") or j.get("lever_id") or j.get("hostedUrl")
-        title = j.get("text")
-        lever_url = j.get("hostedUrl")
-        loc = (j.get("categories") or {}).get("location")
-        created = j.get("createdAt")
-        out.append(_norm(job_id, title, company, loc, lever_url, created, "lever"))
+    for j in data:
+        title = j.get("text") or j.get("title") or ""
+        url = (
+            j.get("hostedUrl")
+            or j.get("applyUrl")
+            or j.get("hosted_url")
+            or f"https://jobs.lever.co/{slug}"
+        )
+        location = ""
+        cats = j.get("categories") or {}
+        if isinstance(cats, dict):
+            location = cats.get("location", "") or cats.get("commitment", "")
+        out.append(_mk_job(company, title, url, location))
     return out
 
-def scrape_ashby(company_conf):
-    org = company_conf["org"]
-    company = company_conf.get("name", org)
-    url = f"https://jobs.ashbyhq.com/api/non-user-graphql"
-    q = {
-        "operationName": "JobBoardWithSections",
-        "variables": {"organizationSlug": org},
-        "query": """
-          query JobBoardWithSections($organizationSlug: String!) {
-            jobBoard: jobBoardWithSections(organizationSlug: $organizationSlug) {
-              sections { title jobs { id title slug locations { name } updatedAt } }
-              organization { name }
-            }
-          }
-        """
-    }
-    r = requests.post(url, json=q, headers=UserAgent, timeout=30)
-    r.raise_for_status()
-    data = r.json()["data"]["jobBoard"]
+
+def fetch_ashby(company: str, org: Optional[str]) -> List[Dict[str, str]]:
+    slug = _valid_org(org)
+    if not slug:
+        raise ValueError(f"Invalid Ashby org: {org}")
+    api = f"https://jobs.ashbyhq.com/api/org/{slug}/job-postings"
+    data = _http_get_json(api)
     out = []
-    for section in data.get("sections", []):
-        for j in section.get("jobs", []):
-            job_id = j.get("id")
-            title = j.get("title")
-            slug = j.get("slug")
-            ashby_url = f"https://jobs.ashbyhq.com/{org}/{slug}"
-            locs = j.get("locations") or []
-            loc = ", ".join([x.get("name") for x in locs if x.get("name")])
-            updated = j.get("updatedAt")
-            out.append(_norm(job_id, title, company, loc, ashby_url, updated, "ashby"))
+    if not data:
+        return out
+    postings = data.get("data") if isinstance(data, dict) else data
+    if not isinstance(postings, list):
+        return out
+    for p in postings:
+        title = p.get("title") or p.get("jobTitle") or ""
+        hosted = p.get("hostedUrl") or p.get("jobUrl") or f"https://jobs.ashbyhq.com/{slug}"
+        loc = ""
+        if isinstance(p.get("location"), dict):
+            loc = p["location"].get("name", "")
+        elif isinstance(p.get("location"), str):
+            loc = p["location"]
+        out.append(_mk_job(company, title, hosted, loc))
     return out
 
-def scrape_generic(company_conf):
-    url = company_conf["url"]
-    company = company_conf.get("name", url)
-    item_sel = company_conf["item_selector"]
-    title_sel = company_conf.get("title_selector")
-    loc_sel = company_conf.get("location_selector")
-    link_sel = company_conf.get("link_selector", "a")
 
-    r = requests.get(url, headers=UserAgent, timeout=30)
-    r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
-    items = soup.select(item_sel)
-    out = []
-    for i in items:
-        title_el = i.select_one(title_sel) if title_sel else None
-        link_el = i.select_one(link_sel)
-        loc_el = i.select_one(loc_sel) if loc_sel else None
-        title = title_el.get_text(strip=True) if title_el else (link_el.get_text(strip=True) if link_el else None)
-        link = link_el["href"] if link_el and link_el.has_attr("href") else url
-        if link and link.startswith("/"):
-            from urllib.parse import urljoin
-            link = urljoin(url, link)
-        loc = loc_el.get_text(strip=True) if loc_el else ""
-        job_id = f"{company}:{title}:{link}"
-        out.append(_norm(job_id, title, company, loc, link, None, "generic"))
-    return out
-
-SCRAPERS = {
-    "greenhouse": scrape_greenhouse,
-    "lever": scrape_lever,
-    "ashby": scrape_ashby,
-    "generic": scrape_generic,
+# -------------------- generic with embedded ATS detection --------------------
+_EMBED_PATTERNS = {
+    "greenhouse": re.compile(r'boards\.greenhouse\.io/(?:embed/job_board\?for=|)([a-z0-9-]+)', re.I),
+    "lever": re.compile(r'jobs\.lever\.co/([a-z0-9-]+)', re.I),
+    "ashby": re.compile(r'jobs\.ashbyhq\.com/([A-Za-z0-9-]+)', re.I),
 }
 
-def filter_jobs(jobs, include_filters, exclude_filters):
-    def _match_any(rx_list, text):
-        return any(re.search(rx, text, re.I) for rx in rx_list)
-    if include_filters:
-        jobs = [j for j in jobs if _match_any(include_filters, f"{j['title']} {j['location']} {j['company']}")]
-    if exclude_filters:
-        jobs = [j for j in jobs if not _match_any(exclude_filters, f"{j['title']} {j['location']} {j['company']}")]
-    return jobs
+_BLOCK_KW = (
+    "blog", "webinar", "webinars", "event", "events", "news", "press",
+    "resource", "resources", "case-study", "case studies", "customer",
+    "customers", "community", "learn", "docs", "documentation",
+    "ebook", "whitepaper", "academy", "podcast", "video", "newsletter",
+    "partners", "pricing", "contact", "about"
+)
+
+_ALLOW_URL_KW = (
+    "job", "jobs", "careers", "career", "opening", "openings",
+    "position", "positions", "opportunity", "opportunities",
+    "work-with-us", "join", "join-us", "role", "roles"
+)
+
+_ALLOW_TEXT_KW = (
+    "engineer", "qa", "quality", "test", "automation", "developer", "sdet",
+    "software", "manager", "analyst", "lead", "senior", "intern",
+    "product", "support", "release", "devops", "site reliability", "sre"
+)
+
+
+def _looks_like_job(href: str, text: str) -> bool:
+    h = (href or "").lower()
+    t = (text or "").lower()
+    if not href or href.startswith("#") or h.startswith("javascript:"):
+        return False
+    if any(b in h for b in _BLOCK_KW) or any(b in t for b in _BLOCK_KW):
+        return False
+    if any(k in h for k in _ALLOW_URL_KW):
+        return True
+    if any(k in t for k in _ALLOW_TEXT_KW):
+        return not any(b in t for b in _BLOCK_KW)
+    return False
+
+
+def _absolutize(base: str, href: str) -> str:
+    if href.startswith("/"):
+        m = re.match(r"^(https?://[^/]+)", base)
+        if m:
+            return m.group(1) + href
+    return href
+
+
+def fetch_generic(company: str, url: str, item_selector: str = "a",
+                  title_selector: str = "", location_selector: str = "", link_selector: str = "a") -> List[Dict[str, str]]:
+    html = _http_get_html(url)
+    if not html:
+        return []
+
+    # 1) detect embedded ATS and delegate
+    for ats, pat in _EMBED_PATTERNS.items():
+        m = pat.search(html)
+        if m:
+            slug = m.group(1)
+            if ats == "greenhouse":
+                try:
+                    return fetch_greenhouse(company, slug)
+                except Exception:
+                    pass
+            elif ats == "lever":
+                try:
+                    return fetch_lever(company, slug)
+                except Exception:
+                    pass
+            elif ats == "ashby":
+                try:
+                    return fetch_ashby(company, slug)
+                except Exception:
+                    pass
+            # if delegate fails, fall through to HTML parsing
+
+    # 2) no embedded ATS detected, parse page with tight heuristics
+    soup = BeautifulSoup(html, "html.parser")
+    nodes = soup.select(item_selector) if item_selector else soup.find_all("a")
+
+    out = []
+    seen = set()
+
+    for n in nodes:
+        a = n if n.name == "a" else (n.select_one(link_selector) if link_selector else n.find("a"))
+        if not a:
+            continue
+        href = (a.get("href") or "").strip()
+        text = _normalize_title(a.get_text(" ", strip=True))
+
+        if not _looks_like_job(href, text):
+            continue
+
+        href = _absolutize(url, href)
+        key = (text, href)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        location = ""
+        if location_selector:
+            loc_node = n.select_one(location_selector)
+            if loc_node:
+                location = _normalize_title(loc_node.get_text(" ", strip=True))
+        else:
+            parent = n if n.name in ("li", "tr", "article", "div", "section") else n.find_parent(["li", "tr", "article", "div", "section"])
+            if parent:
+                pt = _normalize_title(parent.get_text(" ", strip=True))
+                mloc = re.search(r"(remote|hybrid|on[ -]site|united states|us|canada|europe|uk|france|germany|portland|maine)", pt, re.I)
+                if mloc:
+                    location = mloc.group(1)
+
+        out.append(_mk_job(company, text, href, location))
+
+    return out
+
+
+# -------------------- dispatcher --------------------
+def fetch_jobs(entry: Dict[str, Any]) -> List[Dict[str, str]]:
+    c = entry.get("name", "").strip()
+    t = (entry.get("type") or "").strip().lower()
+
+    if t == "greenhouse":
+        try:
+            return fetch_greenhouse(c, entry.get("org"))
+        except ValueError:
+            if entry.get("url"):
+                return fetch_generic(c, entry["url"],
+                                     entry.get("item_selector") or "a",
+                                     entry.get("title_selector") or "",
+                                     entry.get("location_selector") or "",
+                                     entry.get("link_selector") or "a")
+            return []
+    if t == "lever":
+        try:
+            return fetch_lever(c, entry.get("org"))
+        except ValueError:
+            if entry.get("url"):
+                return fetch_generic(c, entry["url"],
+                                     entry.get("item_selector") or "a",
+                                     entry.get("title_selector") or "",
+                                     entry.get("location_selector") or "",
+                                     entry.get("link_selector") or "a")
+            return []
+    if t == "ashby":
+        try:
+            jobs = fetch_ashby(c, entry.get("org"))
+            if jobs:
+                return jobs
+        except ValueError:
+            pass
+        if entry.get("url"):
+            return fetch_generic(c, entry["url"],
+                                 entry.get("item_selector") or "a",
+                                 entry.get("title_selector") or "",
+                                 entry.get("location_selector") or "",
+                                 entry.get("link_selector") or "a")
+        return []
+
+    # generic or unknown
+    if entry.get("url"):
+        return fetch_generic(c, entry["url"],
+                             entry.get("item_selector") or "a",
+                             entry.get("title_selector") or "",
+                             entry.get("location_selector") or "",
+                             entry.get("link_selector") or "a")
+    return []
+
+

@@ -17,7 +17,7 @@ cd jobwatch
 ### 2. Create a virtual environment
 ```powershell
 python -m venv .venv
-.\.venv\Scriptsctivate
+.\.venv\Scripts\activate
 ```
 You should see `(.venv)` at the beginning of your PowerShell prompt — that means it’s active.
 
@@ -154,11 +154,69 @@ It will now fetch new jobs automatically on that schedule.
 
 ---
 
-## 🪄 Tips
+## 🧭 New Components
 
-- Delete `jobwatch.db` if you want to start fresh.  
-- Edit filters anytime and restart — changes take effect immediately.  
-- Use the dropdown in the web UI to sort jobs by different criteria.
+### `discover_careers.py`
+Automatically detects the ATS or career site for each company listed in `companies.txt` and generates a ready-to-use configuration file (`config.generated.yaml`).
+
+Usage examples:
+```powershell
+python discover_careers.py --limit 25 --concurrency 50
+copy config.generated.yaml config.yaml
+```
+
+### `validate_config.py`
+Validates `config.yaml` to detect invalid `org` slugs or missing URLs.
+```powershell
+python validate_config.py
+```
+
+---
+
+## ⚙️ Updated Internals
+
+- **main.py** now imports `fetch_jobs` directly from `scrapers.py` instead of using the old `SCRAPERS` mapping.
+- **scrapers.py** is unified: handles all ATS types and falls back gracefully to generic HTML scraping.
+- Invalid ATS slugs (like `embed`) are automatically skipped or converted to generic jobs.
+- HTTP retry and backoff logic is included for sites returning 403/429/5xx errors.
+
+---
+
+## 🧩 Architecture Overview
+
+```text
+companies.txt ─► discover_careers.py ─► config.generated.yaml
+                                    │
+                                    ▼
+                              config.yaml
+                                    │
+                                    ▼
+main.py ─► scrapers.py ─► storage.py (SQLite)
+                                    │
+                                    ▼
+                                web.py (Flask UI)
+```
+
+---
+
+## 🧰 Troubleshooting
+
+| Symptom | Cause | Fix |
+|----------|--------|-----|
+| `[ERR] ... Invalid Greenhouse org: embed` | Misparsed org slug | Run `validate_config.py` or change type to `generic` |
+| `404 Client Error` | Old or moved careers page | Update `url` in config |
+| Empty job list | Company uses unsupported ATS | Set type to `generic` with proper selectors |
+| `aiohttp` missing | Dependency not installed | Run `pip install aiohttp` |
+
+---
+
+## 🌐 Dashboard Access
+
+After running `python main.py`, open:
+```
+http://127.0.0.1:5001/
+```
+The web UI allows basic sorting and filtering for all stored job entries.
 
 ---
 
